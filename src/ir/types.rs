@@ -8,14 +8,12 @@ use std::fmt::{self};
 use std::mem::discriminant;
 use std::slice::Iter;
 use wasm_encoder::reencode::Reencode;
-use wasm_encoder::{AbstractHeapType, Encode, Ieee32, Ieee64};
-
-use wasmparser::types::TypeIdentifier;
+use wasm_encoder::{AbstractHeapType, Encode};
 use wasmparser::{ConstExpr, HeapType, Operator, RefType, UnpackedIndex, ValType};
 
 use crate::error::Error;
 use crate::error::Error::{InstrumentationError, UnknownId};
-use crate::ir::id::{CustomSectionID, FunctionID, GlobalID, ModuleID, TypeID};
+use crate::ir::id::{CustomSectionID, FunctionID, ModuleID, TypeID};
 use crate::ir::module::add_injection;
 use crate::ir::module::reindex::fix_op_id_mapping;
 use crate::ir::module::side_effects::{InjectType, Injection};
@@ -819,16 +817,16 @@ pub fn valtype_to_wasmencoder_type(val_type: &ValType) -> wasm_encoder::ValType 
 
 #[derive(Debug, Clone)]
 /// Data Segment in a wasm module.
-pub struct DataSegment {
+pub struct DataSegment<'a> {
     /// The kind of data segment.
-    pub kind: DataSegmentKind,
+    pub kind: DataSegmentKind<'a>,
     /// The data of the data segment.
     pub data: Vec<u8>,
     pub tag: InjectTag,
 }
 
-impl DataSegment {
-    pub fn from_wasmparser(data: wasmparser::Data) -> Result<DataSegment> {
+impl<'a> DataSegment<'a> {
+    pub fn from_wasmparser(data: wasmparser::Data<'a>) -> Result<DataSegment<'a>> {
         Ok(DataSegment {
             kind: DataSegmentKind::from_wasmparser(data.kind)?,
             data: data.data.to_vec(),
@@ -836,7 +834,7 @@ impl DataSegment {
         })
     }
 }
-impl TagUtils for DataSegment {
+impl TagUtils for DataSegment<'_> {
     fn get_or_create_tag(&mut self) -> &mut Tag {
         self.tag.get_or_insert_default()
     }
@@ -848,7 +846,7 @@ impl TagUtils for DataSegment {
 
 /// The kind of data segment.
 #[derive(Debug, Clone)]
-pub enum DataSegmentKind {
+pub enum DataSegmentKind<'a> {
     /// The data segment is passive.
     Passive,
     /// The data segment is active.
@@ -857,12 +855,12 @@ pub enum DataSegmentKind {
         memory_index: u32,
         /// The memory offset where this active data segment will be automatically
         /// initialized.
-        offset_expr: InitExpr,
+        offset_expr: InitExpr<'a>,
     },
 }
 
-impl DataSegmentKind {
-    pub(crate) fn from_wasmparser(kind: wasmparser::DataKind) -> Result<DataSegmentKind> {
+impl<'a> DataSegmentKind<'a> {
+    pub(crate) fn from_wasmparser(kind: wasmparser::DataKind<'a>) -> Result<DataSegmentKind<'a>> {
         Ok(match kind {
             wasmparser::DataKind::Passive => DataSegmentKind::Passive,
             wasmparser::DataKind::Active {
@@ -870,7 +868,7 @@ impl DataSegmentKind {
                 offset_expr,
             } => DataSegmentKind::Active {
                 memory_index,
-                offset_expr: InitExpr::eval(&offset_expr)?,
+                offset_expr: InitExpr::read(&offset_expr)?,
             },
         })
     }
@@ -878,17 +876,17 @@ impl DataSegmentKind {
 
 #[derive(Debug, Clone)]
 /// Kind of Element
-pub enum ElementKind {
+pub enum ElementKind<'a> {
     Passive,
     Active {
         table_index: Option<u32>,
-        offset_expr: InitExpr,
+        offset_expr: InitExpr<'a>,
     },
     Declared,
 }
 
-impl ElementKind {
-    pub(crate) fn from_wasmparser(kind: wasmparser::ElementKind) -> Result<ElementKind> {
+impl<'a> ElementKind<'a> {
+    pub(crate) fn from_wasmparser(kind: wasmparser::ElementKind<'a>) -> Result<ElementKind<'a>> {
         match kind {
             wasmparser::ElementKind::Passive => Ok(ElementKind::Passive),
             wasmparser::ElementKind::Declared => Ok(ElementKind::Declared),
@@ -897,7 +895,7 @@ impl ElementKind {
                 offset_expr,
             } => Ok(ElementKind::Active {
                 table_index,
-                offset_expr: InitExpr::eval(&offset_expr)?,
+                offset_expr: InitExpr::read(&offset_expr)?,
             }),
         }
     }
@@ -905,13 +903,16 @@ impl ElementKind {
 
 #[derive(Debug, Clone)]
 /// Type of element
-pub enum ElementItems {
+pub enum ElementItems<'a> {
     Functions(Vec<FunctionID>),
-    ConstExprs { ty: RefType, exprs: Vec<InitExpr> },
+    ConstExprs {
+        ty: RefType,
+        exprs: Vec<InitExpr<'a>>,
+    },
 }
 
-impl ElementItems {
-    pub(crate) fn from_wasmparser(items: wasmparser::ElementItems) -> Result<ElementItems> {
+impl<'a> ElementItems<'a> {
+    pub(crate) fn from_wasmparser(items: wasmparser::ElementItems<'a>) -> Result<ElementItems<'a>> {
         match items {
             wasmparser::ElementItems::Functions(reader) => {
                 let functions = reader
@@ -929,7 +930,7 @@ impl ElementItems {
                     ty: ref_type,
                     exprs: exprs
                         .iter()
-                        .map(InitExpr::eval)
+                        .map(InitExpr::read)
                         .collect::<Result<Vec<_>>>()?,
                 })
             }
@@ -1789,150 +1790,34 @@ where
     }
 }
 
-/// A constant expression which is produced in WebAssembly, typically used in global
-/// initializers or element/data offsets.
+/// An initialization expression for items like globals and element/data offsets.
+/// Stored as sequence of operators for the expression (without a trailing `end`).
+/// Relies on the parser/validator to enforce validity.
 #[derive(Debug, Clone)]
-pub struct InitExpr {
-    pub exprs: Vec<InitInstr>,
+pub struct InitExpr<'a> {
+    pub exprs: Vec<Operator<'a>>,
 }
 
-/// Set of instructions that can be used in Initialization Expressions
-#[derive(Debug, Copy, Clone)]
-pub enum InitInstr {
-    /// An immediate constant value
-    Value(Value),
-    /// A constant value referenced by the global specified
-    Global(GlobalID),
-    /// A null reference
-    RefNull(RefType),
-    /// A function initializer
-    RefFunc(FunctionID),
-    /// Struct Initializer
-    StructNew(TypeID),
-    /// Struct Default
-    StructNewDefault(TypeID),
-    /// Array Initializer
-    ArrayNew(TypeID),
-    /// Default Initialisation
-    ArrayNewDefault(TypeID),
-    /// Fixed Array
-    RefArrayFixed {
-        array_type_index: u32,
-        array_size: u32,
-    },
-    /// Array from Data
-    RefArrayData {
-        array_type_index: u32,
-        array_data_index: u32,
-    },
-    /// Array from Elem
-    RefArrayElem {
-        array_type_index: u32,
-        array_elem_index: u32,
-    },
-    RefI31,
-    /// Reinterpret an `externref` as the equivalent `anyref`
-    AnyConvertExtern,
-    /// Reinterpret an `anyref` as the equivalent `externref`
-    ExternConvertAny,
-}
-impl InitInstr {
-    pub fn fix_id_mapping(
-        &mut self,
-        func_mapping: &HashMap<u32, u32>,
-        global_mapping: &HashMap<u32, u32>,
-    ) -> types::Result<()> {
-        match self {
-            InitInstr::Global(id) => match global_mapping.get(&(*id)) {
-                Some(new_index) => {
-                    **id = *new_index;
-                }
-                None => return Err(InstrumentationError("Deleted global!".to_string())),
-            },
-            InitInstr::RefFunc(id) => match func_mapping.get(&(*id)) {
-                Some(new_index) => {
-                    **id = *new_index;
-                }
-                None => return Err(InstrumentationError("Deleted function!".to_string())),
-            },
-            _ => {}
-        }
-        Ok(())
-    }
-}
-
-impl InitExpr {
-    /// Create a new initialisation expression given a vector of Instructions
-    pub fn new(instructions: Vec<InitInstr>) -> Self {
+impl<'a> InitExpr<'a> {
+    pub fn new(instructions: Vec<Operator<'a>>) -> Self {
         InitExpr {
             exprs: instructions,
         }
     }
 
-    pub fn instructions(&self) -> &[InitInstr] {
+    pub fn instructions(&self) -> &[Operator<'a>] {
         self.exprs.as_slice()
     }
 
-    pub(crate) fn eval(init: &ConstExpr) -> Result<InitExpr> {
-        use wasmparser::Operator::*;
+    pub(crate) fn read(init: &ConstExpr<'a>) -> Result<InitExpr<'a>> {
         let mut reader = init.get_operators_reader();
         let mut instrs = vec![];
         loop {
             let op = reader.read()?;
-            let val = match op {
-                I32Const { value } => InitInstr::Value(Value::I32(value)),
-                I64Const { value } => InitInstr::Value(Value::I64(value)),
-                F32Const { value } => InitInstr::Value(Value::F32(f32::from_bits(value.bits()))),
-                F64Const { value } => InitInstr::Value(Value::F64(f64::from_bits(value.bits()))),
-                V128Const { value } => InitInstr::Value(Value::V128(v128_to_u128(&value))),
-                GlobalGet { global_index } => InitInstr::Global(GlobalID(global_index)),
-                // Marking nullable as true as it's a null reference
-                RefNull { hty } => InitInstr::RefNull(RefType::new(true, hty).ok_or_else(|| {
-                    Error::ConversionError(format!(
-                        "ref.null in constant expression references an unrepresentable heap type: {hty:?}"
-                    ))
-                })?),
-                RefFunc { function_index } => InitInstr::RefFunc(FunctionID(function_index)),
-                StructNew { struct_type_index } => InitInstr::StructNew(TypeID(struct_type_index)),
-                StructNewDefault { struct_type_index } => {
-                    InitInstr::StructNewDefault(TypeID(struct_type_index))
-                }
-                ArrayNew { array_type_index } => InitInstr::ArrayNew(TypeID(array_type_index)),
-                ArrayNewDefault { array_type_index } => {
-                    InitInstr::ArrayNewDefault(TypeID(array_type_index))
-                }
-                ArrayNewFixed {
-                    array_type_index,
-                    array_size,
-                } => InitInstr::RefArrayFixed {
-                    array_type_index,
-                    array_size,
-                },
-                ArrayNewData {
-                    array_type_index,
-                    array_data_index,
-                } => InitInstr::RefArrayData {
-                    array_data_index,
-                    array_type_index,
-                },
-                ArrayNewElem {
-                    array_type_index,
-                    array_elem_index,
-                } => InitInstr::RefArrayElem {
-                    array_type_index,
-                    array_elem_index,
-                },
-                RefI31 => InitInstr::RefI31,
-                AnyConvertExtern => InitInstr::AnyConvertExtern,
-                ExternConvertAny => InitInstr::ExternConvertAny,
-                End => break,
-                other => {
-                    return Err(Error::ConversionError(format!(
-                        "unsupported operator in constant expression: {other:?}"
-                    )));
-                }
-            };
-            instrs.push(val);
+            if matches!(op, Operator::End) {
+                break;
+            }
+            instrs.push(op);
         }
         if !reader.eof() {
             return Err(Error::ConversionError(
@@ -1942,185 +1827,20 @@ impl InitExpr {
         Ok(InitExpr { exprs: instrs })
     }
 
-    pub(crate) fn to_wasmencoder_type(&self) -> wasm_encoder::ConstExpr {
+    pub(crate) fn to_wasmencoder_type(&self) -> Result<wasm_encoder::ConstExpr> {
+        let mut reencoder = wasm_encoder::reencode::RoundtripReencoder;
         let mut bytes = vec![];
-        for instr in self.exprs.iter() {
-            match instr {
-                InitInstr::Value(v) => match v {
-                    Value::I32(v) => wasm_encoder::Instruction::I32Const(*v).encode(&mut bytes),
-                    Value::I64(v) => wasm_encoder::Instruction::I64Const(*v).encode(&mut bytes),
-                    Value::F32(v) => {
-                        wasm_encoder::Instruction::F32Const(Ieee32::from(*v)).encode(&mut bytes)
-                    }
-                    Value::F64(v) => {
-                        wasm_encoder::Instruction::F64Const(Ieee64::from(*v)).encode(&mut bytes)
-                    }
-                    Value::V128(v) => {
-                        wasm_encoder::Instruction::V128Const(*v as i128).encode(&mut bytes)
-                    }
-                },
-                InitInstr::Global(g) => {
-                    wasm_encoder::Instruction::GlobalGet(**g).encode(&mut bytes)
-                }
-                InitInstr::RefNull(ty) => {
-                    wasm_encoder::Instruction::RefNull(match ty.heap_type() {
-                        HeapType::Abstract { shared, ty } => match ty {
-                            wasmparser::AbstractHeapType::Func => {
-                                wasm_encoder::HeapType::Abstract {
-                                    ty: AbstractHeapType::Func,
-                                    shared,
-                                }
-                            }
-                            wasmparser::AbstractHeapType::Extern => {
-                                wasm_encoder::HeapType::Abstract {
-                                    ty: AbstractHeapType::Extern,
-                                    shared,
-                                }
-                            }
-                            wasmparser::AbstractHeapType::Any => wasm_encoder::HeapType::Abstract {
-                                ty: AbstractHeapType::Any,
-                                shared,
-                            },
-                            wasmparser::AbstractHeapType::None => {
-                                wasm_encoder::HeapType::Abstract {
-                                    ty: AbstractHeapType::None,
-                                    shared,
-                                }
-                            }
-                            wasmparser::AbstractHeapType::NoExtern => {
-                                wasm_encoder::HeapType::Abstract {
-                                    ty: AbstractHeapType::NoExtern,
-                                    shared,
-                                }
-                            }
-                            wasmparser::AbstractHeapType::NoFunc => {
-                                wasm_encoder::HeapType::Abstract {
-                                    ty: AbstractHeapType::NoFunc,
-                                    shared,
-                                }
-                            }
-                            wasmparser::AbstractHeapType::Eq => wasm_encoder::HeapType::Abstract {
-                                ty: AbstractHeapType::Eq,
-                                shared,
-                            },
-                            wasmparser::AbstractHeapType::Struct => {
-                                wasm_encoder::HeapType::Abstract {
-                                    ty: AbstractHeapType::Struct,
-                                    shared,
-                                }
-                            }
-                            wasmparser::AbstractHeapType::Array => {
-                                wasm_encoder::HeapType::Abstract {
-                                    ty: AbstractHeapType::Array,
-                                    shared,
-                                }
-                            }
-                            wasmparser::AbstractHeapType::I31 => wasm_encoder::HeapType::Abstract {
-                                ty: AbstractHeapType::I31,
-                                shared,
-                            },
-                            wasmparser::AbstractHeapType::Exn => wasm_encoder::HeapType::Abstract {
-                                ty: AbstractHeapType::Exn,
-                                shared,
-                            },
-                            wasmparser::AbstractHeapType::NoExn => {
-                                wasm_encoder::HeapType::Abstract {
-                                    ty: AbstractHeapType::NoExn,
-                                    shared,
-                                }
-                            }
-                            wasmparser::AbstractHeapType::Cont => {
-                                wasm_encoder::HeapType::Abstract {
-                                    ty: AbstractHeapType::Cont,
-                                    shared,
-                                }
-                            }
-                            wasmparser::AbstractHeapType::NoCont => {
-                                wasm_encoder::HeapType::Abstract {
-                                    ty: AbstractHeapType::NoCont,
-                                    shared,
-                                }
-                            }
-                        },
-                        HeapType::Concrete(id) => {
-                            if let Some(mod_id) = id.as_module_index() {
-                                wasm_encoder::HeapType::Concrete(mod_id)
-                            } else if let Some(rg_id) = id.as_rec_group_index() {
-                                wasm_encoder::HeapType::Concrete(rg_id)
-                            } else if let Some(core) = id.as_core_type_id() {
-                                wasm_encoder::HeapType::Concrete(core.index() as u32)
-                            } else {
-                                unimplemented!("Did not unpack concrete type!")
-                            }
-                        }
-                        HeapType::Exact(id) => {
-                            if let Some(mod_id) = id.as_module_index() {
-                                wasm_encoder::HeapType::Exact(mod_id)
-                            } else if let Some(rg_id) = id.as_rec_group_index() {
-                                wasm_encoder::HeapType::Exact(rg_id)
-                            } else if let Some(core) = id.as_core_type_id() {
-                                wasm_encoder::HeapType::Exact(core.index() as u32)
-                            } else {
-                                unimplemented!("Did not unpack exact type!")
-                            }
-                        }
-                    })
-                    .encode(&mut bytes)
-                }
-                InitInstr::RefFunc(f) => wasm_encoder::Instruction::RefFunc(**f).encode(&mut bytes),
-                InitInstr::StructNew(id) => {
-                    wasm_encoder::Instruction::StructNew(**id).encode(&mut bytes);
-                }
-                InitInstr::ArrayNew(id) => {
-                    wasm_encoder::Instruction::ArrayNew(**id).encode(&mut bytes);
-                }
-
-                InitInstr::StructNewDefault(id) => {
-                    wasm_encoder::Instruction::StructNewDefault(**id).encode(&mut bytes);
-                }
-                InitInstr::ArrayNewDefault(id) => {
-                    wasm_encoder::Instruction::ArrayNewDefault(**id).encode(&mut bytes);
-                }
-                InitInstr::RefArrayFixed {
-                    array_type_index,
-                    array_size,
-                } => {
-                    wasm_encoder::Instruction::ArrayNewFixed {
-                        array_size: *array_size,
-                        array_type_index: *array_type_index,
-                    }
-                    .encode(&mut bytes);
-                }
-                InitInstr::RefArrayData {
-                    array_type_index,
-                    array_data_index,
-                } => {
-                    wasm_encoder::Instruction::ArrayNewData {
-                        array_data_index: *array_data_index,
-                        array_type_index: *array_type_index,
-                    }
-                    .encode(&mut bytes);
-                }
-                InitInstr::RefArrayElem {
-                    array_type_index,
-                    array_elem_index,
-                } => {
-                    wasm_encoder::Instruction::ArrayNewElem {
-                        array_elem_index: *array_elem_index,
-                        array_type_index: *array_type_index,
-                    }
-                    .encode(&mut bytes);
-                }
-                InitInstr::RefI31 => wasm_encoder::Instruction::RefI31.encode(&mut bytes),
-                InitInstr::AnyConvertExtern => {
-                    wasm_encoder::Instruction::AnyConvertExtern.encode(&mut bytes)
-                }
-                InitInstr::ExternConvertAny => {
-                    wasm_encoder::Instruction::ExternConvertAny.encode(&mut bytes)
-                }
-            }
+        for op in self.exprs.iter() {
+            reencoder
+                .instruction(op.clone())
+                .map_err(|e| {
+                    Error::ConversionError(format!(
+                        "failed to re-encode constant-expression operator {op:?}: {e:?}"
+                    ))
+                })?
+                .encode(&mut bytes);
         }
-        wasm_encoder::ConstExpr::raw(bytes)
+        Ok(wasm_encoder::ConstExpr::raw(bytes))
     }
 }
 
@@ -2277,25 +1997,4 @@ impl<'a> CustomSection<'a> {
             deleted: false,
         }
     }
-}
-
-#[allow(clippy::identity_op)]
-pub(crate) fn v128_to_u128(value: &wasmparser::V128) -> u128 {
-    let n = value.bytes();
-    ((n[0] as u128) << 0)
-        | ((n[1] as u128) << 8)
-        | ((n[2] as u128) << 16)
-        | ((n[3] as u128) << 24)
-        | ((n[4] as u128) << 32)
-        | ((n[5] as u128) << 40)
-        | ((n[6] as u128) << 48)
-        | ((n[7] as u128) << 56)
-        | ((n[8] as u128) << 64)
-        | ((n[9] as u128) << 72)
-        | ((n[10] as u128) << 80)
-        | ((n[11] as u128) << 88)
-        | ((n[12] as u128) << 96)
-        | ((n[13] as u128) << 104)
-        | ((n[14] as u128) << 112)
-        | ((n[15] as u128) << 120)
 }

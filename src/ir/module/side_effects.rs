@@ -96,7 +96,7 @@ pub enum Injection<'a> {
         /// The memory offset where this active data segment will be automatically
         /// initialized.
         /// Contains the offset expression for this item.
-        offset_expr: InitExpr,
+        offset_expr: InitExpr<'a>,
         /// The data of the data segment.
         data: Vec<u8>,
         tag: Tag,
@@ -113,7 +113,7 @@ pub enum Injection<'a> {
         /// Whether the global is mutable.
         mutable: bool,
         /// Contains the init expression for this item.
-        init_expr: InitExpr,
+        init_expr: InitExpr<'a>,
         tag: Tag,
     },
     /// Represents a local function that has been added to the module.

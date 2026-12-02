@@ -4,9 +4,10 @@ use wirm::ir::function::FunctionBuilder;
 use wirm::ir::id::{ExportsID, FunctionID, ImportsID, TypeID};
 use wirm::ir::module::module_functions::FuncKind::{Import, Local};
 use wirm::ir::module::module_functions::{ImportedFunction, LocalFunction};
-use wirm::ir::types::{Body, InitExpr, Value};
+use wirm::ir::types::{Body, InitExpr};
 use wirm::opcode::Instrumenter;
-use wirm::{DataType, InitInstr, Module, Opcode};
+use wirm::wasmparser::Operator;
+use wirm::{DataType, Module, Opcode};
 
 use crate::common::check_instrumentation_encoding;
 
@@ -612,7 +613,7 @@ fn add_global_with_import() {
 
     // add new global
     let gid = module.add_global(
-        InitExpr::new(vec![InitInstr::Value(Value::I32(0))]),
+        InitExpr::new(vec![Operator::I32Const { value: 0 }]),
         DataType::I32,
         true,
         false,

@@ -71,16 +71,16 @@ pub struct Module<'a> {
     /// Memories
     pub memories: Memories,
     /// Globals
-    pub globals: ModuleGlobals,
+    pub globals: ModuleGlobals<'a>,
     /// Data Sections
-    pub data: Vec<DataSegment>,
+    pub data: Vec<DataSegment<'a>>,
     data_count_section_exists: bool,
     /// Exports
     pub exports: ModuleExports,
     /// Index of the start function.
     pub start: Option<FunctionID>,
     /// Elements
-    pub elements: Vec<Element>,
+    pub elements: Vec<Element<'a>>,
     /// Tags
     pub tags: Vec<TagType>,
     /// Custom Sections
@@ -1194,11 +1194,11 @@ impl<'a> Module<'a> {
                 match &table.init_expr {
                     None => tables.table(table_ty),
                     Some(const_expr) => {
-                        let mut init = InitExpr::eval(const_expr)?;
+                        let mut init = InitExpr::read(const_expr)?;
                         for i in init.exprs.iter_mut() {
-                            i.fix_id_mapping(&func_mapping, &global_mapping)?;
+                            fix_op_id_mapping(i, &func_mapping, &global_mapping, &memory_mapping)?;
                         }
-                        tables.table_with_init(table_ty, &init.to_wasmencoder_type())
+                        tables.table_with_init(table_ty, &init.to_wasmencoder_type()?)
                     }
                 };
 
@@ -1260,7 +1260,12 @@ impl<'a> Module<'a> {
                     let tag = global.get_tag().clone();
                     if let GlobalKind::Local(LocalGlobal { ty, init_expr, .. }) = &mut global.kind {
                         for expr in init_expr.exprs.iter_mut() {
-                            expr.fix_id_mapping(&func_mapping, &global_mapping)?;
+                            fix_op_id_mapping(
+                                expr,
+                                &func_mapping,
+                                &global_mapping,
+                                &memory_mapping,
+                            )?;
                         }
                         globals.global(
                             wasm_encoder::GlobalType {
@@ -1268,7 +1273,7 @@ impl<'a> Module<'a> {
                                 mutable: ty.mutable,
                                 shared: ty.shared,
                             },
-                            &init_expr.to_wasmencoder_type(),
+                            &init_expr.to_wasmencoder_type()?,
                         );
 
                         if pull_side_effects {
@@ -1401,9 +1406,14 @@ impl<'a> Module<'a> {
                         temp_const_exprs.reserve(exprs.len());
                         for e in exprs.iter_mut() {
                             for i in e.exprs.iter_mut() {
-                                i.fix_id_mapping(&func_mapping, &global_mapping)?;
+                                fix_op_id_mapping(
+                                    i,
+                                    &func_mapping,
+                                    &global_mapping,
+                                    &memory_mapping,
+                                )?;
                             }
-                            temp_const_exprs.push(e.to_wasmencoder_type());
+                            temp_const_exprs.push(e.to_wasmencoder_type()?);
                         }
                         wasm_encoder::Elements::Expressions(
                             wasm_encoder::RefType {
@@ -1424,11 +1434,11 @@ impl<'a> Module<'a> {
                         offset_expr,
                     } => {
                         for e in offset_expr.exprs.iter_mut() {
-                            e.fix_id_mapping(&func_mapping, &global_mapping)?;
+                            fix_op_id_mapping(e, &func_mapping, &global_mapping, &memory_mapping)?;
                         }
                         elements.active(
                             *table_index,
-                            &offset_expr.to_wasmencoder_type(),
+                            &offset_expr.to_wasmencoder_type()?,
                             element_items,
                         );
                     }
@@ -1546,7 +1556,12 @@ impl<'a> Module<'a> {
                         offset_expr,
                     } => {
                         for expr in offset_expr.exprs.iter_mut() {
-                            expr.fix_id_mapping(&func_mapping, &global_mapping)?;
+                            fix_op_id_mapping(
+                                expr,
+                                &func_mapping,
+                                &global_mapping,
+                                &memory_mapping,
+                            )?;
                         }
                         let new_idx = match memory_mapping.get(memory_index) {
                             Some(new_index) => *new_index,
@@ -1572,7 +1587,7 @@ impl<'a> Module<'a> {
                             }
                         }
 
-                        data.active(new_idx, &offset_expr.to_wasmencoder_type(), segment_data)
+                        data.active(new_idx, &offset_expr.to_wasmencoder_type()?, segment_data)
                     }
                 };
             }
@@ -1633,7 +1648,7 @@ impl<'a> Module<'a> {
 
     /// Add a new Data Segment to the module.
     /// Returns the index of the new Data Segment in the Data Section.
-    pub fn add_data(&mut self, data: DataSegment) -> DataSegmentID {
+    pub fn add_data(&mut self, data: DataSegment<'a>) -> DataSegmentID {
         let index = self.data.len();
         self.data.push(data);
         DataSegmentID(index as u32)
@@ -1950,7 +1965,7 @@ impl<'a> Module<'a> {
     // =============================
 
     /// Add a new global to the module.
-    pub(crate) fn add_global_internal(&mut self, global: Global) -> GlobalID {
+    pub(crate) fn add_global_internal(&mut self, global: Global<'a>) -> GlobalID {
         self.num_local_globals += 1;
         self.globals.add(global)
     }
@@ -1958,7 +1973,7 @@ impl<'a> Module<'a> {
     /// Create a new locally-defined global and add it to the module.
     pub fn add_global(
         &mut self,
-        init_expr: InitExpr,
+        init_expr: InitExpr<'a>,
         content_ty: DataType,
         mutable: bool,
         shared: bool,
@@ -1969,7 +1984,7 @@ impl<'a> Module<'a> {
     /// Create a new locally-defined global and add it to the module.
     pub fn add_global_with_tag(
         &mut self,
-        init_expr: InitExpr,
+        init_expr: InitExpr<'a>,
         content_ty: DataType,
         mutable: bool,
         shared: bool,
@@ -2060,7 +2075,7 @@ impl<'a> Module<'a> {
     pub fn mod_global_init_expr(
         &mut self,
         global_id: GlobalID,
-        new_expr: InitExpr,
+        new_expr: InitExpr<'a>,
     ) -> types::Result<()> {
         self.globals.mod_global_init_expr(*global_id, new_expr)
     }
