@@ -361,7 +361,7 @@ impl<'a> Instrumenter<'a> for ModuleIterator<'_, 'a> {
 }
 
 impl<'a> IteratingInstrumenter<'a> for ModuleIterator<'_, 'a> {
-    fn add_global(&mut self, global: Global) -> GlobalID {
+    fn add_global(&mut self, global: Global<'a>) -> GlobalID {
         self.module.globals.add(global)
     }
 }

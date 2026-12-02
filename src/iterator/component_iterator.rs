@@ -434,7 +434,7 @@ impl<'b> Instrumenter<'b> for ComponentIterator<'_, 'b> {
 }
 
 impl<'b> IteratingInstrumenter<'b> for ComponentIterator<'_, 'b> {
-    fn add_global(&mut self, global: Global) -> GlobalID {
+    fn add_global(&mut self, global: Global<'b>) -> GlobalID {
         let curr_mod = *self.curr_module() as usize;
 
         self.comp.modules[curr_mod].globals.add(global)

@@ -107,5 +107,5 @@ pub trait IteratingInstrumenter<'a>: Instrumenter<'a, Pos = Location> + Iterator
     // ==== VAR INJECTION ====
 
     /// Adds a global to the current module and returns the Global ID
-    fn add_global(&mut self, global: Global) -> GlobalID;
+    fn add_global(&mut self, global: Global<'a>) -> GlobalID;
 }
