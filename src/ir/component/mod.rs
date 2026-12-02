@@ -702,6 +702,23 @@ impl<'a> Component<'a> {
         }
     }
 
+    fn slice_section<'b>(
+        wasm: &'b [u8],
+        start: u64,
+        range: &std::ops::Range<u64>,
+    ) -> Result<&'b [u8], Error> {
+        let lo = range.start.checked_sub(start);
+        let hi = range.end.checked_sub(start);
+        match (lo, hi) {
+            (Some(lo), Some(hi)) if lo <= hi && (hi as usize) <= wasm.len() => {
+                Ok(&wasm[lo as usize..hi as usize])
+            }
+            _ => Err(Error::TruncatedSection {
+                range: range.clone(),
+            }),
+        }
+    }
+
     /// Parse a `Component` from a wasm binary.
     ///
     /// Set enable_multi_memory to `true` to support parsing modules using multiple memories.
@@ -993,8 +1010,7 @@ impl<'a> Component<'a> {
                     // Indicating the start of a new module
                     stack.push(Encoding::Module);
                     let m = Module::parse_internal(
-                        &wasm[(unchecked_range.start - start) as usize
-                            ..(unchecked_range.end - start) as usize],
+                        Self::slice_section(wasm, start, &unchecked_range)?,
                         enable_multi_memory,
                         with_offsets,
                         parser,
@@ -1023,8 +1039,7 @@ impl<'a> Component<'a> {
 
                     stack.push(Encoding::Component);
                     let cmp = Component::parse_comp(
-                        &wasm[(unchecked_range.start - start) as usize
-                            ..(unchecked_range.end - start) as usize],
+                        Self::slice_section(wasm, start, &unchecked_range)?,
                         enable_multi_memory,
                         with_offsets,
                         parser,
