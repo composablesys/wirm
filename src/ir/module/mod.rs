@@ -1457,7 +1457,7 @@ impl<'a> Module<'a> {
             module.section(&data_count);
         }
 
-        if !tmp.num_local_functions > 0 {
+        if tmp.num_local_functions > 0 {
             let mut code = wasm_encoder::CodeSection::new();
 
             #[cfg(feature = "parallel")]
