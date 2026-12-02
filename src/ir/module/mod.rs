@@ -731,6 +731,9 @@ impl<'a> Module<'a> {
     }
 
     /// Emit the module into a wasm binary file.
+    ///
+    /// Note: this mutates `self` to recalculate IDs and resolve instrumentation.
+    /// If you need the module unmodified after encode, clone it before calling.
     pub fn emit_wasm(&mut self, file_name: &str) -> types::Result<()> {
         let (module, _) = self.encode_internal(false)?;
         let wasm = module.finish();
@@ -751,6 +754,14 @@ impl<'a> Module<'a> {
     /// let result = module.encode();
     /// ```
     pub fn encode(&self) -> types::Result<Vec<u8>> {
+        Ok((*self).clone().encode_internal(false)?.0.finish())
+    }
+
+    /// Consume and encode the module into a wasm binary.
+    ///
+    /// This is equivalent to [`Module::encode`] but avoids a full module clone,
+    /// so prefer it on hot paths where you no longer need the module.
+    pub fn into_wasm(mut self) -> types::Result<Vec<u8>> {
         Ok(self.encode_internal(false)?.0.finish())
     }
 
@@ -916,12 +927,12 @@ impl<'a> Module<'a> {
         for (idx, op) in ops.iter_mut().enumerate() {
             fix_op_id_mapping(op, func_mapping, global_mapping, memory_mapping)?;
             if flags.is_none() {
-                encode(&op.clone(), &mut function, &mut reencode);
+                encode(op, &mut function, &mut reencode);
                 continue;
             }
             let instrument = &mut flags.as_mut().unwrap()[idx];
             if !instrument.has_instr() {
-                encode(&op.clone(), &mut function, &mut reencode);
+                encode(op, &mut function, &mut reencode);
                 continue;
             } else {
                 instrument.check_special_is_resolved()?;
@@ -961,7 +972,7 @@ impl<'a> Module<'a> {
                         )?;
                     }
                 } else {
-                    encode(&op.clone(), &mut function, &mut reencode);
+                    encode(op, &mut function, &mut reencode);
                 }
 
                 // Now encode the after instructions
@@ -1010,7 +1021,7 @@ impl<'a> Module<'a> {
     /// Encodes an Wirm Module to a wasm_encoder Module.
     /// This requires a mutable reference to self due to the special instrumentation resolution step.
     pub(crate) fn encode_internal(
-        &self,
+        &mut self,
         pull_side_effects: bool,
     ) -> types::Result<(
         wasm_encoder::Module,
@@ -1018,8 +1029,7 @@ impl<'a> Module<'a> {
     )> {
         #[cfg(feature = "parallel")]
         use rayon::prelude::*;
-
-        let mut tmp = self.clone();
+        let tmp = &mut *self;
 
         // First fix the ID mappings throughout the module
         let func_mapping = if tmp.functions.recalculate_ids {
