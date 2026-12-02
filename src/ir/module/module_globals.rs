@@ -13,17 +13,17 @@ type Result<T> = std::result::Result<T, Error>;
 
 /// Represents whether a Global is Local or Imported
 #[derive(Clone, Debug)]
-pub enum GlobalKind {
-    Local(LocalGlobal),
+pub enum GlobalKind<'a> {
+    Local(LocalGlobal<'a>),
     Import(ImportedGlobal),
 }
 
 /// Represents a global that is locally defined in the module.
 #[derive(Clone, Debug)]
-pub struct LocalGlobal {
+pub struct LocalGlobal<'a> {
     pub global_id: GlobalID,
     pub ty: GlobalType,
-    pub init_expr: InitExpr,
+    pub init_expr: InitExpr<'a>,
 }
 
 /// Represents a global that is imported into the module.
@@ -46,15 +46,15 @@ impl ImportedGlobal {
 
 /// Globals in a wasm module.
 #[derive(Debug, Clone)]
-pub struct Global {
+pub struct Global<'a> {
     /// The kind of global (imported or locally-defined).
-    pub(crate) kind: GlobalKind,
+    pub(crate) kind: GlobalKind<'a>,
     /// Whether this global was deleted.
     pub(crate) deleted: bool,
     pub tag: InjectTag,
 }
 
-impl GetID for Global {
+impl GetID for Global<'_> {
     /// Get the ID of the global
     fn get_id(&self) -> u32 {
         match &self.kind {
@@ -67,7 +67,7 @@ impl GetID for Global {
     }
 }
 
-impl LocalOrImport for Global {
+impl LocalOrImport for Global<'_> {
     /// Returns whether this global is locally defined (not imported).
     fn is_local(&self) -> bool {
         matches!(&self.kind, GlobalKind::Local(_))
@@ -83,7 +83,7 @@ impl LocalOrImport for Global {
         self.deleted
     }
 }
-impl TagUtils for Global {
+impl TagUtils for Global<'_> {
     fn get_or_create_tag(&mut self) -> &mut Tag {
         self.tag.get_or_insert_default()
     }
@@ -92,8 +92,8 @@ impl TagUtils for Global {
         &self.tag
     }
 }
-impl Global {
-    pub fn new(kind: GlobalKind, tag: InjectTag) -> Self {
+impl<'a> Global<'a> {
+    pub fn new(kind: GlobalKind<'a>, tag: InjectTag) -> Self {
         Self {
             kind,
             deleted: false,
@@ -103,9 +103,9 @@ impl Global {
 
     /// Convert from wasmparser Global representation to Wirm's representation.
     /// Assumes this is a locally-defined global (not imported).
-    pub(crate) fn from_wasmparser(global: wasmparser::Global) -> Result<Global> {
+    pub(crate) fn from_wasmparser(global: wasmparser::Global<'a>) -> Result<Global<'a>> {
         let ty = global.ty;
-        let init_expr = InitExpr::eval(&global.init_expr)?;
+        let init_expr = InitExpr::read(&global.init_expr)?;
         Ok(Global {
             kind: GlobalKind::Local(LocalGlobal {
                 global_id: GlobalID(0),
@@ -133,30 +133,30 @@ impl Global {
         self.deleted = true;
     }
 
-    pub fn kind(&self) -> &GlobalKind {
+    pub fn kind(&self) -> &GlobalKind<'a> {
         &self.kind
     }
 }
 
 /// The globals section of a module
 #[derive(Clone, Debug, Default)]
-pub struct ModuleGlobals {
-    globals: Vec<Global>,
+pub struct ModuleGlobals<'a> {
+    globals: Vec<Global<'a>>,
     pub(crate) recalculate_ids: bool,
 }
 
-impl AsVec<Global> for ModuleGlobals {
-    fn as_vec(&self) -> &Vec<Global> {
+impl<'a> AsVec<Global<'a>> for ModuleGlobals<'a> {
+    fn as_vec(&self) -> &Vec<Global<'a>> {
         &self.globals
     }
-    fn as_vec_mut(&mut self) -> &mut Vec<Global> {
+    fn as_vec_mut(&mut self) -> &mut Vec<Global<'a>> {
         &mut self.globals
     }
 }
 
-impl ModuleGlobals {
+impl<'a> ModuleGlobals<'a> {
     /// Create a new globals section
-    pub fn new(imports: &ModuleImports, local_globals: Vec<Global>) -> Self {
+    pub fn new(imports: &ModuleImports, local_globals: Vec<Global<'a>>) -> Self {
         let mut result = ModuleGlobals::default();
 
         // Add the imported globals
@@ -190,17 +190,17 @@ impl ModuleGlobals {
     }
 
     /// Get kind of global
-    pub fn get_kind(&self, global_id: GlobalID) -> &GlobalKind {
+    pub fn get_kind(&self, global_id: GlobalID) -> &GlobalKind<'a> {
         &self.globals[*global_id as usize].kind
     }
 
     /// Create an iterable over the global section
-    pub fn iter(&self) -> std::slice::Iter<'_, Global> {
+    pub fn iter(&self) -> std::slice::Iter<'_, Global<'a>> {
         self.globals.iter()
     }
 
     /// Create an iterable over the global section
-    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Global> {
+    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, Global<'a>> {
         self.globals.iter_mut()
     }
 
@@ -223,7 +223,7 @@ impl ModuleGlobals {
     }
 
     /// Add a new Global to the module. Returns the index of the new Global.
-    pub(crate) fn add(&mut self, mut global: Global) -> GlobalID {
+    pub(crate) fn add(&mut self, mut global: Global<'a>) -> GlobalID {
         let id = GlobalID(self.globals.len() as u32);
         global.set_id(id);
         self.globals.push(global);
@@ -232,7 +232,7 @@ impl ModuleGlobals {
     pub(crate) fn mod_global_init_expr(
         &mut self,
         global_id: u32,
-        new_expr: InitExpr,
+        new_expr: InitExpr<'a>,
     ) -> types::Result<()> {
         if let Some(Global {
             kind: GlobalKind::Local(LocalGlobal { init_expr, .. }),

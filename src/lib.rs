@@ -266,7 +266,6 @@ pub use crate::ir::module::Module;
 pub use crate::ir::types::DataSegment;
 pub use crate::ir::types::DataSegmentKind;
 pub use crate::ir::types::DataType;
-pub use crate::ir::types::InitInstr;
 pub use crate::ir::types::Location;
 
 // Re-export so users can have the same types that we use internally.

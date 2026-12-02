@@ -100,13 +100,13 @@ impl<'a> Table<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub struct Element {
-    pub kind: ElementKind,
-    pub items: ElementItems,
+pub struct Element<'a> {
+    pub kind: ElementKind<'a>,
+    pub items: ElementItems<'a>,
     tag: InjectTag,
 }
 
-impl TagUtils for Element {
+impl TagUtils for Element<'_> {
     fn get_or_create_tag(&mut self) -> &mut Tag {
         self.tag.get_or_insert_default()
     }
@@ -116,8 +116,8 @@ impl TagUtils for Element {
     }
 }
 
-impl Element {
-    pub fn new(kind: ElementKind, items: ElementItems, tag: InjectTag) -> Self {
+impl<'a> Element<'a> {
+    pub fn new(kind: ElementKind<'a>, items: ElementItems<'a>, tag: InjectTag) -> Self {
         Self { kind, items, tag }
     }
 }
