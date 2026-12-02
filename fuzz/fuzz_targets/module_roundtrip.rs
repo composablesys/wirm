@@ -39,4 +39,13 @@ fuzz_target!(|smith: SmithModule| {
     wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
         .validate_all(&encoded)
         .expect("re-encoded module failed wasmparser validation");
+
+    // Check both encoding paths are equivalent
+    let consumed = module
+        .into_wasm()
+        .expect("parsed module failed to re-encode via into_wasm");
+    assert_eq!(
+        encoded, consumed,
+        "encode() and into_wasm() produced different bytes",
+    );
 });

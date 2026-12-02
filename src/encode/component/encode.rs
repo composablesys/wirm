@@ -679,7 +679,7 @@ fn encode_module_section(
     module: &Module,
     component: &mut wasm_encoder::Component,
 ) -> types::Result<()> {
-    component.section(&ModuleSection(&module.encode_internal(false)?.0));
+    component.section(&ModuleSection(&(*module).clone().encode_internal(false)?.0));
     Ok(())
 }
 fn encode_comp_inst_section(

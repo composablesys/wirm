@@ -109,6 +109,15 @@ fuzz_target!(|smith: SmithModule| {
         .validate_all(&encoded)
         .expect("instrumented module failed wasmparser validation");
 
+    // Check both encoding paths are equivalent
+    let consumed = module
+        .into_wasm()
+        .expect("instrumented module failed to re-encode via into_wasm");
+    assert_eq!(
+        encoded, consumed,
+        "encode() and into_wasm() produced different bytes",
+    );
+
     let post_count = count_ops(&encoded);
     assert_eq!(
         post_count,

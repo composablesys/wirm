@@ -30,14 +30,15 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-features --all-targets -- -D warnings
 
-  # Run CLI across OS targets
+  # Run CLI across OS targets and feature configurations
   build_and_test:
-    name: Build + Test (${{ matrix.os }})
+    name: Build + Test (${{ matrix.os }}, ${{ matrix.features == '' && 'default' || 'parallel' }})
     runs-on: ${{ matrix.os }}
 
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
+        features: ["", "--all-features"]
 
     steps:
       - uses: actions/checkout@v4
@@ -48,13 +49,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --locked --verbose
+        run: cargo build --locked --verbose ${{ matrix.features }}
 
       - name: Run tests
-        run: cargo test --locked --all-features --verbose
+        run: cargo test --locked --verbose ${{ matrix.features }}
 
       - name: Run tests (release)
-        run: cargo test --release --locked --all-features --verbose
+        run: cargo test --release --locked --verbose ${{ matrix.features }}
 
 
   # Does the fuzzer still compile?

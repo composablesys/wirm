@@ -8,7 +8,8 @@ use wasmparser::{ExternalKind, Operator, TypeRef};
 
 impl<'a> Module<'a> {
     pub fn pull_side_effects(&mut self) -> types::Result<HashMap<InjectType, Vec<Injection<'a>>>> {
-        Ok(self.encode_internal(true)?.1)
+        // clone so the caller's module is left untouched.
+        Ok((*self).clone().encode_internal(true)?.1)
     }
 }
 
