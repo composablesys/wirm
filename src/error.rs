@@ -31,11 +31,9 @@ pub enum Error {
         code_section_actual_count: usize,
     },
     MultipleStartSections,
-    /// `memory.grow` and `memory.size` operations must have a 0x00 byte
-    /// immediately after the instruction (it is not valid to have some other
-    /// variable length encoding representation of 0). This is because the
-    /// immediate byte will be used to reference other memories in the
-    /// multi-memory proposal.
+    TruncatedSection {
+        range: Range<u64>,
+    },
     InvalidMemoryReservedByte {
         func_range: Range<u64>,
     },
@@ -118,6 +116,13 @@ impl std::fmt::Display for Error {
             }
             Error::MultipleStartSections => {
                 write!(f, "Multiple start sections")
+            }
+            Error::TruncatedSection { range } => {
+                write!(
+                    f,
+                    "Nested section declares byte range {}-{} that exceeds the available input",
+                    range.start, range.end
+                )
             }
             Error::InvalidMemoryReservedByte { func_range } => {
                 write!(f, "Found a `memory.*` instruction with an invalid reserved byte in function at {:?}", func_range)

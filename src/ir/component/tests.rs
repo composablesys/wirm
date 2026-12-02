@@ -1440,3 +1440,20 @@ fn test_delete_custom_section_invalid_id() {
 
     assert_eq!(comp.custom_sections.len(), before);
 }
+
+#[test]
+fn test_parse_truncated_nested_section_does_not_panic() {
+    // component header: magic + version/layer
+    const HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+    // section id 1 (module) declaring 5 bytes of payload, but with none
+    // following => the declared range runs off the end of the input.
+    let mut truncated_module = HEADER.to_vec();
+    truncated_module.extend([0x01, 0x05]);
+    assert!(Component::parse(&truncated_module, false, false).is_err());
+
+    // same for a nested component section (id 4).
+    let mut truncated_component = HEADER.to_vec();
+    truncated_component.extend([0x04, 0x05]);
+    assert!(Component::parse(&truncated_component, false, false).is_err());
+}
