@@ -365,15 +365,11 @@ fn concretize_export_all_patterns_same_signature() {
             sig.params.len()
         );
         assert!(
-            matches!(
-                sig.params[0],
-                (
-                    "x",
-                    crate::ir::component::concrete::ConcreteValType::Primitive(
-                        wasmparser::PrimitiveValType::U32
-                    )
-                )
-            ),
+            sig.params[0].0 == "x"
+                && matches!(
+                    *sig.params[0].1,
+                    ConcreteValType::Primitive(wasmparser::PrimitiveValType::U32)
+                ),
             "{label}: expected (\"x\", Primitive(U32)), got {:?}",
             sig.params[0]
         );
@@ -465,7 +461,7 @@ fn first_param_type(wat: &str) -> ConcreteValType<'_> {
     let Some(ConcreteType::Instance { funcs, .. }) = comp.concretize_import("iface") else {
         panic!("expected Instance");
     };
-    funcs
+    let ty = funcs
         .into_iter()
         .next()
         .unwrap()
@@ -474,7 +470,9 @@ fn first_param_type(wat: &str) -> ConcreteValType<'_> {
         .into_iter()
         .next()
         .unwrap()
-        .1
+        .1;
+
+    (*ty).clone()
 }
 
 #[test]
@@ -744,8 +742,8 @@ fn server_and_middleware_concretize_to_same_func_type() {
 
     // The result types must be structurally equal — before the fix, one path
     // would return Resource while the other returned Variant.
-    let sb_result = sb_funcs[0].1.result.as_ref();
-    let ma_result = ma_funcs[0].1.result.as_ref();
+    let sb_result = sb_funcs[0].1.result.as_deref();
+    let ma_result = ma_funcs[0].1.result.as_deref();
     assert!(
         matches!(sb_result, Some(ConcreteValType::Variant(_))),
         "server_b result should be Variant, got {sb_result:?}"
@@ -828,8 +826,8 @@ fn server_and_middleware_same_func_type_explicit_type_decl() {
     assert_eq!(sb_funcs[0].0, "handle");
     assert_eq!(ma_funcs[0].0, "handle");
 
-    let sb_result = sb_funcs[0].1.result.as_ref();
-    let ma_result = ma_funcs[0].1.result.as_ref();
+    let sb_result = sb_funcs[0].1.result.as_deref();
+    let ma_result = ma_funcs[0].1.result.as_deref();
     assert!(
         matches!(sb_result, Some(ConcreteValType::Variant(_))),
         "server_b result should be Variant, got {sb_result:?}"
@@ -876,11 +874,11 @@ fn concretize_func_param_via_alias_to_imported_instance_type_direct() {
     };
     assert_eq!(ft.params.len(), 1, "expected 1 param");
     assert!(
-        matches!(ft.params[0].1, ConcreteValType::Variant(_)),
+        matches!(*ft.params[0].1, ConcreteValType::Variant(_)),
         "param type should be Variant (resolve_type_from_import_instance), got {:?}",
         ft.params[0].1
     );
-    let ConcreteValType::Variant(cases) = &ft.params[0].1 else {
+    let ConcreteValType::Variant(cases) = &*ft.params[0].1 else {
         unreachable!()
     };
     assert_eq!(cases.len(), 2);
@@ -1258,7 +1256,7 @@ fn concretize_func_import_referencing_imported_subresource() {
     // path stays caught.
     let result_ty = ft.result.expect("expected a result type");
     assert!(
-        matches!(result_ty, ConcreteValType::NamedResource("counter")),
+        matches!(*result_ty, ConcreteValType::NamedResource("counter")),
         "expected NamedResource(\"counter\"), got {result_ty:?}"
     );
 }
@@ -1394,7 +1392,7 @@ fn concretize_func_import_referencing_borrowed_imported_subresource() {
     let (param_name, param_ty) = ft.params.into_iter().next().expect("expected one param");
     assert_eq!(param_name, "self");
     assert!(
-        matches!(param_ty, ConcreteValType::NamedResource("counter")),
+        matches!(*param_ty, ConcreteValType::NamedResource("counter")),
         "expected NamedResource(\"counter\"), got {param_ty:?}"
     );
 }
@@ -1456,4 +1454,29 @@ fn test_parse_truncated_nested_section_does_not_panic() {
     let mut truncated_component = HEADER.to_vec();
     truncated_component.extend([0x04, 0x05]);
     assert!(Component::parse(&truncated_component, false, false).is_err());
+}
+
+#[test]
+fn concretize_shares_repeated_types() {
+    use std::rc::Rc;
+    let b = bytes(
+        r#"(component
+          (type (record (field "a" u8)))
+          (type (tuple 0 0))
+          (type (func (param "x" 1)))
+          (import "f" (func (type 2)))
+        )"#,
+    );
+    let comp = parsed(&b);
+
+    let Some(ConcreteType::Func(ft)) = comp.concretize_import("f") else {
+        panic!("expected Some(Func)");
+    };
+    let ConcreteValType::Tuple(elems) = &*ft.params[0].1 else {
+        panic!("expected a Tuple param");
+    };
+    assert!(
+        Rc::ptr_eq(&elems[0], &elems[1]),
+        "the two references to type 0 should share one node, not be duplicated"
+    );
 }
