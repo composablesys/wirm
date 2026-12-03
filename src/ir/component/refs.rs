@@ -651,7 +651,7 @@ impl GetTypeRefs for CompositeInnerType {
             }
             CompositeInnerType::Cont(ContType(ty)) => refs.push(RefKind::new(IndexedRef {
                 depth: Depth::default(),
-                space: Space::CompType,
+                space: Space::CoreType,
                 index: ty.unpack().as_module_index().unwrap(),
             })),
             CompositeInnerType::Func(_) => {}
