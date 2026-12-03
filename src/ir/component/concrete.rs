@@ -35,7 +35,9 @@ use crate::ir::component::visitor::utils::{TypeBodyDecls, VisitCtxInner};
 use crate::ir::component::visitor::{ResolvedItem, VisitCtx};
 use crate::Component;
 use log::warn;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use wasmparser::{
     ComponentAlias, ComponentDefinedType, ComponentExport, ComponentExternalKind,
     ComponentFuncType, ComponentInstance, ComponentOuterAliasKind, ComponentType, ComponentTypeRef,
@@ -59,7 +61,7 @@ pub enum ConcreteType<'a> {
     /// reason about or re-emit the instance's named types.
     Instance {
         funcs: Vec<(&'a str, ConcreteFuncType<'a>)>,
-        type_exports: Vec<(&'a str, ConcreteValType<'a>)>,
+        type_exports: Vec<(&'a str, Rc<ConcreteValType<'a>>)>,
     },
     /// A single function type.
     Func(ConcreteFuncType<'a>),
@@ -73,28 +75,28 @@ pub struct ConcreteFuncType<'a> {
     /// Whether this is an `async` function.
     pub is_async: bool,
     /// Named parameters.
-    pub params: Vec<(&'a str, ConcreteValType<'a>)>,
+    pub params: Vec<(&'a str, Rc<ConcreteValType<'a>>)>,
     /// Return type, if any.
-    pub result: Option<ConcreteValType<'a>>,
+    pub result: Option<Rc<ConcreteValType<'a>>>,
 }
 
 /// A fully-resolved value type with no index references.
 #[derive(Debug, Clone)]
 pub enum ConcreteValType<'a> {
     Primitive(PrimitiveValType),
-    Record(Vec<(&'a str, Box<ConcreteValType<'a>>)>),
-    Variant(Vec<(&'a str, Option<Box<ConcreteValType<'a>>>)>),
-    List(Box<ConcreteValType<'a>>),
-    Tuple(Vec<ConcreteValType<'a>>),
-    Option(Box<ConcreteValType<'a>>),
+    Record(Vec<(&'a str, Rc<ConcreteValType<'a>>)>),
+    Variant(Vec<(&'a str, Option<Rc<ConcreteValType<'a>>>)>),
+    List(Rc<ConcreteValType<'a>>),
+    Tuple(Vec<Rc<ConcreteValType<'a>>>),
+    Option(Rc<ConcreteValType<'a>>),
     Result {
-        ok: Option<Box<ConcreteValType<'a>>>,
-        err: Option<Box<ConcreteValType<'a>>>,
+        ok: Option<Rc<ConcreteValType<'a>>>,
+        err: Option<Rc<ConcreteValType<'a>>>,
     },
     Flags(Vec<&'a str>),
     Enum(Vec<&'a str>),
-    Map(Box<ConcreteValType<'a>>, Box<ConcreteValType<'a>>),
-    FixedLengthList(Box<ConcreteValType<'a>>, u32),
+    Map(Rc<ConcreteValType<'a>>, Rc<ConcreteValType<'a>>),
+    FixedLengthList(Rc<ConcreteValType<'a>>, u32),
     /// A resource handle carrying its WIT name.
     NamedResource(&'a str),
     /// An async handle (`future<T>` or `stream<T>`).
@@ -188,6 +190,17 @@ impl<'a> Component<'a> {
 // Internal concretization logic
 // ============================================================
 
+/// Cache for [`concretize_defined_type`], keyed by the pointer identity of the
+/// resolved `ComponentDefinedType` node. Entries are `Rc` so shared subtrees
+/// are shared in the output too, not copied at each reference.
+///
+/// Keys are only meaningful within a single `(cx, resource_map)` region. Start
+/// a fresh cache when either changes.
+type TypeMemo<'a> = RefCell<HashMap<*const (), Rc<ConcreteValType<'a>>>>;
+fn new_type_memo<'a>() -> TypeMemo<'a> {
+    RefCell::new(HashMap::new())
+}
+
 /// Follow an `Outer` alias once and return the resolved item plus a
 /// `cx` re-anchored by this alias's depth, so depth=0 refs inside the
 /// resolved item's body dispatch into the right index space.
@@ -228,6 +241,7 @@ fn concretize_comp_type<'a>(
                 comp,
                 &cx,
                 &resource_map,
+                &new_type_memo(),
             )))
         }
         ComponentType::Resource { .. } => Some(ConcreteType::Resource),
@@ -386,7 +400,7 @@ fn resolved_is_resource<'a>(
 /// Return value from [`concretize_instance_decls`]: function exports and named type exports.
 struct ConcreteInstanceDecls<'a> {
     funcs: Vec<(&'a str, ConcreteFuncType<'a>)>,
-    type_exports: Vec<(&'a str, ConcreteValType<'a>)>,
+    type_exports: Vec<(&'a str, Rc<ConcreteValType<'a>>)>,
 }
 
 fn concretize_instance_decls<'a>(
@@ -396,6 +410,7 @@ fn concretize_instance_decls<'a>(
 ) -> ConcreteInstanceDecls<'a> {
     // Build a map of own-type-local-idx → resource-name for named resource types.
     let resource_map = build_instance_resource_map(decls, cx);
+    let memo = new_type_memo();
 
     let mut funcs = vec![];
     let mut type_exports = vec![];
@@ -403,21 +418,29 @@ fn concretize_instance_decls<'a>(
         if let InstanceTypeDeclaration::Export { name, ty, .. } = decl {
             if let Some(type_ref) = decl.get_type_refs().first() {
                 let resolved = cx.resolve(&type_ref.ref_);
-                if let Some(ft) = resolve_and_concretize_func(resolved, comp, cx, &resource_map) {
+                if let Some(ft) =
+                    resolve_and_concretize_func(resolved, comp, cx, &resource_map, &memo)
+                {
                     funcs.push((name.name, ft));
                 } else {
                     // Not a function export — check if it's a type export.
                     match ty {
                         ComponentTypeRef::Type(TypeBounds::SubResource) => {
-                            type_exports
-                                .push((name.name, ConcreteValType::NamedResource(name.name)));
+                            type_exports.push((
+                                name.name,
+                                Rc::new(ConcreteValType::NamedResource(name.name)),
+                            ));
                         }
                         ComponentTypeRef::Type(TypeBounds::Eq(_)) => {
                             // Re-resolve (first resolve was consumed by resolve_and_concretize_func).
                             let resolved2 = cx.resolve(&type_ref.ref_);
-                            if let Some(cvt) =
-                                concretize_from_resolved_to_val(resolved2, comp, cx, &resource_map)
-                            {
+                            if let Some(cvt) = concretize_from_resolved_to_val(
+                                resolved2,
+                                comp,
+                                cx,
+                                &resource_map,
+                                &memo,
+                            ) {
                                 type_exports.push((name.name, cvt));
                             }
                         }
@@ -439,10 +462,11 @@ fn concretize_from_resolved_to_val<'a>(
     comp: &'a Component<'a>,
     cx: &VisitCtx<'a>,
     resource_map: &HashMap<u32, &'a str>,
-) -> Option<ConcreteValType<'a>> {
+    memo: &TypeMemo<'a>,
+) -> Option<Rc<ConcreteValType<'a>>> {
     match resolved {
         ResolvedItem::CompType(_, ComponentType::Defined(dt)) => {
-            Some(concretize_defined_type(dt, comp, cx, resource_map))
+            Some(concretize_defined_type(dt, comp, cx, resource_map, memo))
         }
         // A bare `ComponentType::Resource` has no surrounding name
         // context. Valid WIT always declares resources under a name
@@ -458,7 +482,13 @@ fn concretize_from_resolved_to_val<'a>(
         // and the alias points one scope up at the declared type.
         ResolvedItem::Alias(_, alias @ ComponentAlias::Outer { .. }) => {
             let (resolved, outer_cx) = follow_outer_alias(alias, cx);
-            concretize_from_resolved_to_val(resolved, comp, &outer_cx, resource_map)
+            concretize_from_resolved_to_val(
+                resolved,
+                comp,
+                &outer_cx,
+                resource_map,
+                &new_type_memo(),
+            )
         }
         // An outer `alias outer` can land on an instance-export alias
         // at the parent component scope (e.g.
@@ -481,7 +511,9 @@ fn concretize_from_resolved_to_val<'a>(
                     // (e.g. wit-bindgen-core unwraps it for
                     // `HandleLift`). Returning bare `Resource` here
                     // drops the name and panics the consumer.
-                    Some(ConcreteType::Resource) => Some(ConcreteValType::NamedResource(name)),
+                    Some(ConcreteType::Resource) => {
+                        Some(Rc::new(ConcreteValType::NamedResource(name)))
+                    }
                     _ => None,
                 }
             } else {
@@ -496,7 +528,9 @@ fn concretize_from_resolved_to_val<'a>(
         ResolvedItem::Import(_, imp) => {
             for tr in imp.get_type_refs() {
                 let inner = comp.resolve(&tr.ref_);
-                if let Some(cvt) = concretize_from_resolved_to_val(inner, comp, cx, resource_map) {
+                if let Some(cvt) =
+                    concretize_from_resolved_to_val(inner, comp, cx, resource_map, memo)
+                {
                     return Some(cvt);
                 }
             }
@@ -531,14 +565,15 @@ fn resolve_and_concretize_func<'a>(
     comp: &'a Component<'a>,
     cx: &VisitCtx<'a>,
     resource_map: &HashMap<u32, &'a str>,
+    memo: &TypeMemo<'a>,
 ) -> Option<ConcreteFuncType<'a>> {
     match resolved {
         ResolvedItem::CompType(_, ComponentType::Func(ft)) => {
-            Some(concretize_func_ty(ft, comp, cx, resource_map))
+            Some(concretize_func_ty(ft, comp, cx, resource_map, memo))
         }
         ResolvedItem::Alias(_, alias @ ComponentAlias::Outer { .. }) => {
             let (resolved, outer_cx) = follow_outer_alias(alias, cx);
-            resolve_and_concretize_func(resolved, comp, &outer_cx, resource_map)
+            resolve_and_concretize_func(resolved, comp, &outer_cx, resource_map, &new_type_memo())
         }
         // `InstanceExport` aliases carry the instance index relative to the owning component's
         // instance namespace.  Resolve through the instantiated component's export instead of
@@ -572,7 +607,7 @@ fn resolve_and_concretize_func<'a>(
             let type_ref = imp.get_type_refs().into_iter().next()?;
             match comp.resolve(&type_ref.ref_) {
                 ResolvedItem::CompType(_, ComponentType::Func(ft)) => {
-                    Some(concretize_func_ty(ft, comp, cx, resource_map))
+                    Some(concretize_func_ty(ft, comp, cx, resource_map, memo))
                 }
                 _ => None,
             }
@@ -590,18 +625,19 @@ fn concretize_func_ty<'a>(
     comp: &'a Component<'a>,
     cx: &VisitCtx<'a>,
     resource_map: &HashMap<u32, &'a str>,
+    memo: &TypeMemo<'a>,
 ) -> ConcreteFuncType<'a> {
     ConcreteFuncType {
         is_async: ft.async_,
         params: ft
             .params
             .iter()
-            .map(|(name, ty)| (*name, concretize_val_type(ty, comp, cx, resource_map)))
+            .map(|(name, ty)| (*name, concretize_val_type(ty, comp, cx, resource_map, memo)))
             .collect(),
         result: ft
             .result
             .as_ref()
-            .map(|ty| concretize_val_type(ty, comp, cx, resource_map)),
+            .map(|ty| concretize_val_type(ty, comp, cx, resource_map, memo)),
     }
 }
 
@@ -610,12 +646,13 @@ fn concretize_val_type<'a>(
     comp: &'a Component<'a>,
     cx: &VisitCtx<'a>,
     resource_map: &HashMap<u32, &'a str>,
-) -> ConcreteValType<'a> {
+    memo: &TypeMemo<'a>,
+) -> Rc<ConcreteValType<'a>> {
     match ty {
-        ComponentValType::Primitive(p) => ConcreteValType::Primitive(*p),
+        ComponentValType::Primitive(p) => Rc::new(ConcreteValType::Primitive(*p)),
         ComponentValType::Type(_) => {
             if let Some(type_ref) = ty.get_type_refs().first() {
-                concretize_from_resolved(cx.resolve(&type_ref.ref_), comp, cx, resource_map)
+                concretize_from_resolved(cx.resolve(&type_ref.ref_), comp, cx, resource_map, memo)
             } else {
                 unreachable!("`ComponentValType::Type(idx)` always carries exactly one type ref in a valid binary")
             }
@@ -628,12 +665,15 @@ fn concretize_from_resolved<'a>(
     comp: &'a Component<'a>,
     cx: &VisitCtx<'a>,
     resource_map: &HashMap<u32, &'a str>,
-) -> ConcreteValType<'a> {
+    memo: &TypeMemo<'a>,
+) -> Rc<ConcreteValType<'a>> {
     match resolved {
-        ResolvedItem::CompType(_, ty) => concretize_comp_type_to_val(ty, comp, cx, resource_map),
+        ResolvedItem::CompType(_, ty) => {
+            concretize_comp_type_to_val(ty, comp, cx, resource_map, memo)
+        }
         ResolvedItem::Alias(_, alias @ ComponentAlias::Outer { .. }) => {
             let (resolved, outer_cx) = follow_outer_alias(alias, cx);
-            concretize_from_resolved(resolved, comp, &outer_cx, resource_map)
+            concretize_from_resolved(resolved, comp, &outer_cx, resource_map, &new_type_memo())
         }
         // Same fix as in `resolve_and_concretize_func`: bypass `cx.resolve()` for InstanceExport
         // and look up the type directly through the instantiated component's export chain.
@@ -657,7 +697,7 @@ fn concretize_from_resolved<'a>(
                 // Downstream code keys resource identity by name
                 // (wit-bindgen-core unwraps it for `HandleLift`).
                 // Returning bare `Resource` here drops the name.
-                Some(ConcreteType::Resource) => ConcreteValType::NamedResource(name),
+                Some(ConcreteType::Resource) => Rc::new(ConcreteValType::NamedResource(name)),
                 // `concretize_export` returns `None` for exports the
                 // concretizer doesn't reconstruct today (notably
                 // `Defined` types). Flesh out handling here when a
@@ -679,20 +719,21 @@ fn concretize_from_resolved<'a>(
                 .into_iter()
                 .next()
                 .expect("invalid component: Import used as a val type has no type ref");
-            concretize_from_resolved(cx.resolve(&type_ref.ref_), comp, cx, resource_map)
+            concretize_from_resolved(cx.resolve(&type_ref.ref_), comp, cx, resource_map, memo)
         }
         ResolvedItem::InstTyDeclExport(_, decl) => {
             let type_ref =
                 decl.get_type_refs().into_iter().next().expect(
                     "invalid component: InstTyDeclExport used as a val type has no type ref",
                 );
-            concretize_from_resolved(cx.resolve(&type_ref.ref_), comp, cx, resource_map)
+            concretize_from_resolved(cx.resolve(&type_ref.ref_), comp, cx, resource_map, memo)
         }
         ResolvedItem::Export(_, export) => concretize_from_resolved(
             cx.resolve(&export.get_item_ref().ref_),
             comp,
             cx,
             resource_map,
+            memo,
         ),
         // Reaching this arm means the input references a
         // `Module` / `Func` / `CompInst` / `CoreInst` / `CoreType` /
@@ -711,9 +752,10 @@ fn concretize_comp_type_to_val<'a>(
     comp: &'a Component<'a>,
     cx: &VisitCtx<'a>,
     resource_map: &HashMap<u32, &'a str>,
-) -> ConcreteValType<'a> {
+    memo: &TypeMemo<'a>,
+) -> Rc<ConcreteValType<'a>> {
     match ty {
-        ComponentType::Defined(def) => concretize_defined_type(def, comp, cx, resource_map),
+        ComponentType::Defined(def) => concretize_defined_type(def, comp, cx, resource_map, memo),
         ComponentType::Resource { .. } => panic!(
             "concretize_comp_type_to_val: bare ComponentType::Resource has no name \
              context — caller should be using resource_map / SubResource decls to \
@@ -730,18 +772,18 @@ fn concretize_defined_type<'a>(
     comp: &'a Component<'a>,
     cx: &VisitCtx<'a>,
     resource_map: &HashMap<u32, &'a str>,
-) -> ConcreteValType<'a> {
-    match ty {
+    memo: &TypeMemo<'a>,
+) -> Rc<ConcreteValType<'a>> {
+    let key = ty as *const ComponentDefinedType as *const ();
+    if let Some(cached) = memo.borrow().get(&key) {
+        return Rc::clone(cached);
+    }
+    let result = Rc::new(match ty {
         ComponentDefinedType::Primitive(p) => ConcreteValType::Primitive(*p),
         ComponentDefinedType::Record(fields) => ConcreteValType::Record(
             fields
                 .iter()
-                .map(|(name, ty)| {
-                    (
-                        *name,
-                        Box::new(concretize_val_type(ty, comp, cx, resource_map)),
-                    )
-                })
+                .map(|(name, ty)| (*name, concretize_val_type(ty, comp, cx, resource_map, memo)))
                 .collect(),
         ),
         ComponentDefinedType::Variant(cases) => ConcreteValType::Variant(
@@ -751,39 +793,39 @@ fn concretize_defined_type<'a>(
                     (
                         c.name,
                         c.ty.as_ref()
-                            .map(|t| Box::new(concretize_val_type(t, comp, cx, resource_map))),
+                            .map(|t| concretize_val_type(t, comp, cx, resource_map, memo)),
                     )
                 })
                 .collect(),
         ),
         ComponentDefinedType::List(ty) => {
-            ConcreteValType::List(Box::new(concretize_val_type(ty, comp, cx, resource_map)))
+            ConcreteValType::List(concretize_val_type(ty, comp, cx, resource_map, memo))
         }
         ComponentDefinedType::Tuple(types) => ConcreteValType::Tuple(
             types
                 .iter()
-                .map(|t| concretize_val_type(t, comp, cx, resource_map))
+                .map(|t| concretize_val_type(t, comp, cx, resource_map, memo))
                 .collect(),
         ),
         ComponentDefinedType::Option(ty) => {
-            ConcreteValType::Option(Box::new(concretize_val_type(ty, comp, cx, resource_map)))
+            ConcreteValType::Option(concretize_val_type(ty, comp, cx, resource_map, memo))
         }
         ComponentDefinedType::Result { ok, err } => ConcreteValType::Result {
             ok: ok
                 .as_ref()
-                .map(|t| Box::new(concretize_val_type(t, comp, cx, resource_map))),
+                .map(|t| concretize_val_type(t, comp, cx, resource_map, memo)),
             err: err
                 .as_ref()
-                .map(|t| Box::new(concretize_val_type(t, comp, cx, resource_map))),
+                .map(|t| concretize_val_type(t, comp, cx, resource_map, memo)),
         },
         ComponentDefinedType::Flags(names) => ConcreteValType::Flags(names.to_vec()),
         ComponentDefinedType::Enum(names) => ConcreteValType::Enum(names.to_vec()),
         ComponentDefinedType::Map(key, val) => ConcreteValType::Map(
-            Box::new(concretize_val_type(key, comp, cx, resource_map)),
-            Box::new(concretize_val_type(val, comp, cx, resource_map)),
+            concretize_val_type(key, comp, cx, resource_map, memo),
+            concretize_val_type(val, comp, cx, resource_map, memo),
         ),
         ComponentDefinedType::FixedLengthList(elem, size) => ConcreteValType::FixedLengthList(
-            Box::new(concretize_val_type(elem, comp, cx, resource_map)),
+            concretize_val_type(elem, comp, cx, resource_map, memo),
             *size,
         ),
         // `own<T>` and `borrow<T>` share the same name resolution.
@@ -801,7 +843,9 @@ fn concretize_defined_type<'a>(
         ComponentDefinedType::Future(_) | ComponentDefinedType::Stream(_) => {
             ConcreteValType::AsyncHandle
         }
-    }
+    });
+    memo.borrow_mut().insert(key, Rc::clone(&result));
+    result
 }
 
 /// Concretize a `FromExports` synthetic instance into a [`ConcreteType::Instance`].
@@ -822,6 +866,7 @@ fn concretize_from_exports_instance<'a>(
     };
 
     let resource_map = build_component_resource_map(comp, &cx);
+    let memo = new_type_memo();
 
     let mut funcs = vec![];
     for export in exports.iter() {
@@ -829,7 +874,7 @@ fn concretize_from_exports_instance<'a>(
             continue; // Skip non-function exports (nested instances, types, etc.)
         }
         let resolved = comp.resolve(&export.get_item_ref().ref_);
-        if let Some(ft) = resolve_and_concretize_func(resolved, comp, &cx, &resource_map) {
+        if let Some(ft) = resolve_and_concretize_func(resolved, comp, &cx, &resource_map, &memo) {
             funcs.push((export.name.name, ft));
         }
     }
@@ -858,6 +903,7 @@ fn concretize_comp_func_exports<'a>(comp: &'a Component<'a>) -> Option<ConcreteT
     // Build a resource map from the component's type exports so that resources used
     // as function parameters/results can be named (e.g. "request", "response").
     let resource_map = build_component_resource_map(comp, &cx);
+    let memo = new_type_memo();
 
     let mut funcs = vec![];
     let mut type_exports = vec![];
@@ -865,7 +911,9 @@ fn concretize_comp_func_exports<'a>(comp: &'a Component<'a>) -> Option<ConcreteT
         match export.kind {
             ComponentExternalKind::Func => {
                 let resolved = comp.resolve(&export.get_item_ref().ref_);
-                if let Some(ft) = resolve_and_concretize_func(resolved, comp, &cx, &resource_map) {
+                if let Some(ft) =
+                    resolve_and_concretize_func(resolved, comp, &cx, &resource_map, &memo)
+                {
                     funcs.push((export.name.name, ft));
                 }
             }
@@ -876,10 +924,10 @@ fn concretize_comp_func_exports<'a>(comp: &'a Component<'a>) -> Option<ConcreteT
                     // Use NamedResource so the vid matches function param resource vids.
                     type_exports.push((
                         export.name.name,
-                        ConcreteValType::NamedResource(export.name.name),
+                        Rc::new(ConcreteValType::NamedResource(export.name.name)),
                     ));
                 } else if let Some(cvt) =
-                    concretize_from_resolved_to_val(resolved, comp, &cx, &resource_map)
+                    concretize_from_resolved_to_val(resolved, comp, &cx, &resource_map, &memo)
                 {
                     type_exports.push((export.name.name, cvt));
                 }
@@ -992,7 +1040,7 @@ fn resolve_type_from_import_instance<'a>(
     comp: &'a Component<'a>,
     instance_index: u32,
     type_name: &'a str,
-) -> ConcreteValType<'a> {
+) -> Rc<ConcreteValType<'a>> {
     let inst_ref = IndexedRef {
         depth: Depth::default(),
         space: Space::CompInst,
@@ -1045,7 +1093,13 @@ fn resolve_type_from_import_instance<'a>(
             }
             if let Some(tr) = decl.get_type_refs().first() {
                 let resolved = inner_cx.resolve(&tr.ref_);
-                return concretize_from_resolved(resolved, comp, &inner_cx, &resource_map);
+                return concretize_from_resolved(
+                    resolved,
+                    comp,
+                    &inner_cx,
+                    &resource_map,
+                    &new_type_memo(),
+                );
             }
         }
     }
@@ -1053,7 +1107,7 @@ fn resolve_type_from_import_instance<'a>(
     // the name the caller asked for as a `NamedResource` so downstream
     // consumers (wit-bindgen-core, splicer) don't end up with
     // anonymous resources and the name-matching logic stays sound.
-    ConcreteValType::NamedResource(type_name)
+    Rc::new(ConcreteValType::NamedResource(type_name))
 }
 
 /// Follow a function alias that points into an **import** instance (not a locally-instantiated
