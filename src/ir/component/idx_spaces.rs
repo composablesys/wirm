@@ -705,7 +705,7 @@ impl IndexSpaceOf for ComponentExport<'_> {
             ComponentExternalKind::Value => Space::CompVal,
             ComponentExternalKind::Type => Space::CompType,
             ComponentExternalKind::Instance => Space::CompInst,
-            ComponentExternalKind::Component => Space::CompInst, // verified in alias.wast
+            ComponentExternalKind::Component => Space::Comp,
         }
     }
 }
