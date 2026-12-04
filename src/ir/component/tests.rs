@@ -1480,3 +1480,106 @@ fn concretize_shares_repeated_types() {
         "the two references to type 0 should share one node, not be duplicated"
     );
 }
+
+// --- Nested-component parsing: depth handling ---
+
+/// Preamble of an empty component binary (`\0asm` + component version/layer).
+const EMPTY_COMPONENT: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x0D, 0x00, 0x01, 0x00];
+
+fn write_u32_leb(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// Wrap `inner` (a complete component binary) in `levels` nested component
+/// sections, producing a binary whose innermost component sits `levels` deep.
+fn nest_component(inner: Vec<u8>, levels: usize) -> Vec<u8> {
+    let mut cur = inner;
+    for _ in 0..levels {
+        let mut wrapped = EMPTY_COMPONENT.to_vec();
+        wrapped.push(4); // component section id
+        write_u32_leb(&mut wrapped, cur.len() as u32);
+        wrapped.extend_from_slice(&cur);
+        cur = wrapped;
+    }
+    cur
+}
+
+/// Count how many single-child nesting levels hang below `comp`.
+fn nesting_depth(comp: &Component<'_>) -> usize {
+    let mut depth = 0;
+    let mut cur = comp;
+    while cur.components.len() == 1 {
+        depth += 1;
+        cur = &cur.components[0];
+    }
+    depth
+}
+
+#[test]
+fn nested_components_round_trip() {
+    const LEVELS: usize = 30;
+    let b = nest_component(EMPTY_COMPONENT.to_vec(), LEVELS);
+
+    let comp = Component::parse(&b, false, false).unwrap();
+    assert_eq!(nesting_depth(&comp), LEVELS);
+
+    // Re-encode and re-parse: nesting must survive the round trip, confirming
+    // the manual-skip loop reads each nested component exactly once.
+    let encoded = comp.encode().unwrap();
+    let comp2 = Component::parse(&encoded, false, false).unwrap();
+    assert_eq!(nesting_depth(&comp2), LEVELS);
+}
+
+#[test]
+fn nested_components_too_deep_errors() {
+    // Past the default limit: a `parse_comp` is entered with
+    // `depth > DEFAULT_MAX_COMPONENT_NESTING_DEPTH` and must return a clean
+    // error rather than overflowing the stack.
+    let b = nest_component(
+        EMPTY_COMPONENT.to_vec(),
+        crate::DEFAULT_MAX_COMPONENT_NESTING_DEPTH as usize + 16,
+    );
+
+    match Component::parse(&b, false, false) {
+        Err(crate::error::Error::ComponentNestingTooDeep { .. }) => {}
+        other => panic!("expected ComponentNestingTooDeep, got {other:?}"),
+    }
+}
+
+#[test]
+fn nested_components_override_allows_deeper() {
+    // A component nested past the default limit is still valid: a caller with a
+    // larger stack can raise the cap and parse it. Run on a thread with an
+    // explicit large stack so the deep recursion has room.
+    let levels = crate::DEFAULT_MAX_COMPONENT_NESTING_DEPTH as usize + 60;
+    let b = nest_component(EMPTY_COMPONENT.to_vec(), levels);
+
+    // The default cap rejects it.
+    assert!(matches!(
+        Component::parse(&b, false, false),
+        Err(crate::error::Error::ComponentNestingTooDeep { .. })
+    ));
+
+    // With a raised cap (and enough stack) it parses successfully.
+    let depth = std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let comp =
+                Component::parse_with_max_nesting_depth(&b, false, false, levels as u32).unwrap();
+            nesting_depth(&comp)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(depth, levels);
+}

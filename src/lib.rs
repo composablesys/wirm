@@ -261,7 +261,7 @@ pub mod subiterator;
 pub use crate::opcode::Opcode;
 
 pub use crate::ir::component::Component;
-// pub use crate::ir::function::FunctionBuilder;
+pub use crate::ir::component::DEFAULT_MAX_COMPONENT_NESTING_DEPTH;
 pub use crate::ir::module::Module;
 pub use crate::ir::types::DataSegment;
 pub use crate::ir::types::DataSegmentKind;
