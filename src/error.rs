@@ -37,6 +37,9 @@ pub enum Error {
     InvalidMemoryReservedByte {
         func_range: Range<u64>,
     },
+    ComponentNestingTooDeep {
+        depth: u32,
+    },
 }
 
 impl From<BinaryReaderError> for Error {
@@ -126,6 +129,13 @@ impl std::fmt::Display for Error {
             }
             Error::InvalidMemoryReservedByte { func_range } => {
                 write!(f, "Found a `memory.*` instruction with an invalid reserved byte in function at {:?}", func_range)
+            }
+            Error::ComponentNestingTooDeep { depth } => {
+                write!(
+                    f,
+                    "Component nesting depth {} exceeds the maximum supported depth",
+                    depth
+                )
             }
         }
     }

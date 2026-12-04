@@ -31,11 +31,14 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use wasmparser::{
-    CanonicalFunction, ComponentAlias, ComponentExport, ComponentExternName, ComponentExternalKind,
-    ComponentImport, ComponentInstance, ComponentOuterAliasKind, ComponentStartFunction,
-    ComponentType, ComponentTypeRef, ComponentValType, CoreType, Encoding, ExternalKind, Instance,
-    NameMap, Parser, Payload, TypeBounds,
+    CanonicalFunction, Chunk, ComponentAlias, ComponentExport, ComponentExternName,
+    ComponentExternalKind, ComponentImport, ComponentInstance, ComponentOuterAliasKind,
+    ComponentStartFunction, ComponentType, ComponentTypeRef, ComponentValType, CoreType,
+    ExternalKind, Instance, NameMap, Parser, Payload, TypeBounds,
 };
+
+/// Default maximum component nesting depth to guarding against adversarial input.
+pub const DEFAULT_MAX_COMPONENT_NESTING_DEPTH: u32 = 64;
 
 pub mod concrete;
 pub mod idx_spaces;
@@ -192,6 +195,16 @@ impl<'a> Component<'a> {
     /// `Outer`-scope aliases pointing back into `self`) resolve correctly
     /// against `self`'s items.
     pub fn add_component_from_bytes(&mut self, bytes: &'a [u8]) -> Result<ComponentId, Error> {
+        self.add_component_from_bytes_with_max_depth(bytes, DEFAULT_MAX_COMPONENT_NESTING_DEPTH)
+    }
+
+    /// Like [`Component::add_component_from_bytes`], but with an explicit cap on
+    /// component nesting depth.
+    pub fn add_component_from_bytes_with_max_depth(
+        &mut self,
+        bytes: &'a [u8],
+        max_depth: u32,
+    ) -> Result<ComponentId, Error> {
         let (sub_space_id, sub_uid, registry, store) = self.alloc_sub_scope();
         let sub = Self::parse_comp(
             bytes,
@@ -203,6 +216,8 @@ impl<'a> Component<'a> {
             sub_uid,
             registry,
             store,
+            0,
+            max_depth,
         )?;
         Ok(self.register_sub_component(sub))
     }
@@ -739,6 +754,22 @@ impl<'a> Component<'a> {
         enable_multi_memory: bool,
         with_offsets: bool,
     ) -> Result<Component<'_>, Error> {
+        Self::parse_with_max_nesting_depth(
+            wasm,
+            enable_multi_memory,
+            with_offsets,
+            DEFAULT_MAX_COMPONENT_NESTING_DEPTH,
+        )
+    }
+
+    /// Parse a `Component` like [`Component::parse`], but with an explicit cap on
+    /// component nesting depth.
+    pub fn parse_with_max_nesting_depth(
+        wasm: &'_ [u8],
+        enable_multi_memory: bool,
+        with_offsets: bool,
+        max_nesting_depth: u32,
+    ) -> Result<Component<'_>, Error> {
         let parser = Parser::new(0);
 
         let mut registry = IndexScopeRegistry::default();
@@ -755,6 +786,8 @@ impl<'a> Component<'a> {
             root_uid,
             Rc::new(RefCell::new(registry)),
             Rc::new(RefCell::new(store)),
+            0,
+            max_nesting_depth,
         );
         res
     }
@@ -769,7 +802,13 @@ impl<'a> Component<'a> {
         my_uid: CompUniqueId,
         registry_handle: RegistryHandle,
         store_handle: StoreHandle,
+        depth: u32,
+        max_nesting_depth: u32,
     ) -> Result<Component<'a>, Error> {
+        if depth > max_nesting_depth {
+            return Err(Error::ComponentNestingTooDeep { depth });
+        }
+
         let mut modules = AppendOnlyVec::default();
         let mut core_types = AppendOnlyVec::default();
         let mut component_types = AppendOnlyVec::default();
@@ -785,7 +824,6 @@ impl<'a> Component<'a> {
 
         let mut sections = vec![];
         let mut num_sections: usize = 0;
-        let mut stack = vec![];
 
         // Names
         let mut component_name: Option<String> = None;
@@ -803,32 +841,16 @@ impl<'a> Component<'a> {
         let mut core_type_names = Names::default();
         let mut type_names = Names::default();
 
-        for payload in parser.parse_all(wasm) {
-            let payload = payload?;
-
-            // `wasmparser::Parser::parse_all` yields payloads from every
-            // nesting level via its own internal recursion. For subcomponents
-            // and submodules we've already handed off to a separate recursive
-            // `parse_comp` / `parse_internal` call, so we need to skip those
-            // nested payloads here. The `stack` counter tracks how deep we
-            // are inside a nested-but-already-processed section: every nested
-            // `ComponentSection`/`ModuleSection` bumps it, every `End`
-            // unbumps. Top-level `End` (stack empty) and the nested section
-            // that we entered ourselves both fall through to the match.
-            match &payload {
-                Payload::End(_) if !stack.is_empty() => {
-                    stack.pop();
-                    continue;
-                }
-                Payload::ComponentSection { .. } | Payload::ModuleSection { .. }
-                    if !stack.is_empty() =>
-                {
-                    stack.push(Encoding::Component); // marker; variant unused
-                    continue;
-                }
-                _ if !stack.is_empty() => continue,
-                _ => {}
-            }
+        // Drive the parser to skip parsing nested items
+        let mut parser = parser;
+        let mut data = wasm;
+        loop {
+            let (payload, consumed) = match parser.parse(data, true)? {
+                // We pass `true` in parse, so this is unreachable (see `Parser::parse` docs)
+                Chunk::NeedMoreData(_) => unreachable!(),
+                Chunk::Parsed { payload, consumed } => (payload, consumed),
+            };
+            data = &data[consumed..];
 
             match payload {
                 Payload::ComponentImportSection(import_section_reader) => {
@@ -1007,14 +1029,14 @@ impl<'a> Component<'a> {
                     parser,
                     unchecked_range,
                 } => {
-                    // Indicating the start of a new module
-                    stack.push(Encoding::Module);
                     let m = Module::parse_internal(
                         Self::slice_section(wasm, start, &unchecked_range)?,
                         enable_multi_memory,
                         with_offsets,
                         parser,
                     )?;
+                    // skip over the module bytes
+                    data = &data[(unchecked_range.end - unchecked_range.start) as usize..];
                     store_handle.borrow_mut().assign_assumed_id(
                         &space_id,
                         &m.index_space_of(),
@@ -1037,7 +1059,7 @@ impl<'a> Component<'a> {
                     let sub_uid = registry_handle.borrow_mut().alloc_uid();
                     let sect = ComponentSection::Component;
 
-                    stack.push(Encoding::Component);
+                    // Parse the nested component
                     let cmp = Component::parse_comp(
                         Self::slice_section(wasm, start, &unchecked_range)?,
                         enable_multi_memory,
@@ -1048,7 +1070,11 @@ impl<'a> Component<'a> {
                         sub_uid,
                         Rc::clone(&registry_handle),
                         Rc::clone(&store_handle),
+                        depth + 1,
+                        max_nesting_depth,
                     )?;
+                    // skip component's body in parser
+                    data = &data[(unchecked_range.end - unchecked_range.start) as usize..];
                     store_handle.borrow_mut().assign_assumed_id(
                         &space_id,
                         &cmp.index_space_of(),
@@ -1151,7 +1177,9 @@ impl<'a> Component<'a> {
                     contents: _,
                     range: _,
                 } => return Err(Error::UnknownSection { section_id: id }),
-                Payload::Version { .. } | Payload::End { .. } => {} // nothing to do
+                Payload::Version { .. } => {} // nothing to do
+                // We don't descend into nested sections, so this is the top-level component's `End`, stop here!
+                Payload::End { .. } => break,
                 other => return Err(Error::UnhandledPayload(format!("{other:?}"))),
             }
         }
