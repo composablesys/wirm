@@ -480,11 +480,12 @@ impl IdxSpace {
         curr
     }
 
-    pub fn lookup_assumed_id(&self, section: &ComponentSection, vec_idx: usize) -> Option<usize> {
-        let (_group, vector) = match section {
-            ComponentSection::ComponentImport => ("imports", &self.imports_assumed_ids),
-            ComponentSection::ComponentExport => ("exports", &self.exports_assumed_ids),
-            ComponentSection::Alias => ("aliases", &self.alias_assumed_ids),
+    /// Which index-space subtype a component section's items are tracked under.
+    fn subtype_of(section: &ComponentSection) -> SpaceSubtype {
+        match section {
+            ComponentSection::ComponentImport => SpaceSubtype::Import,
+            ComponentSection::ComponentExport => SpaceSubtype::Export,
+            ComponentSection::Alias => SpaceSubtype::Alias,
 
             ComponentSection::Component
             | ComponentSection::Module
@@ -494,10 +495,33 @@ impl IdxSpace {
             | ComponentSection::ComponentInstance
             | ComponentSection::Canon
             | ComponentSection::CustomSection
-            | ComponentSection::ComponentStartSection => ("main", &self.main_assumed_ids),
-        };
+            | ComponentSection::ComponentStartSection => SpaceSubtype::Main,
+        }
+    }
 
-        vector.get(&vec_idx).map(|res| res.unwrap_single())
+    /// The assumed-id map backing a given subtype.
+    fn assumed_ids(&self, subtype: SpaceSubtype) -> &HashMap<usize, AssumedIdForIdx> {
+        match subtype {
+            SpaceSubtype::Import => &self.imports_assumed_ids,
+            SpaceSubtype::Export => &self.exports_assumed_ids,
+            SpaceSubtype::Alias => &self.alias_assumed_ids,
+            SpaceSubtype::Main => &self.main_assumed_ids,
+        }
+    }
+
+    fn assumed_ids_mut(&mut self, subtype: SpaceSubtype) -> &mut HashMap<usize, AssumedIdForIdx> {
+        match subtype {
+            SpaceSubtype::Import => &mut self.imports_assumed_ids,
+            SpaceSubtype::Export => &mut self.exports_assumed_ids,
+            SpaceSubtype::Alias => &mut self.alias_assumed_ids,
+            SpaceSubtype::Main => &mut self.main_assumed_ids,
+        }
+    }
+
+    pub fn lookup_assumed_id(&self, section: &ComponentSection, vec_idx: usize) -> Option<usize> {
+        self.assumed_ids(Self::subtype_of(section))
+            .get(&vec_idx)
+            .map(|res| res.unwrap_single())
     }
 
     pub fn lookup_assumed_id_with_subvec(
@@ -506,23 +530,7 @@ impl IdxSpace {
         vec_idx: usize,
         subvec_idx: usize,
     ) -> Option<usize> {
-        let (_group, vector) = match section {
-            ComponentSection::ComponentImport => ("imports", &self.imports_assumed_ids),
-            ComponentSection::ComponentExport => ("exports", &self.exports_assumed_ids),
-            ComponentSection::Alias => ("aliases", &self.alias_assumed_ids),
-
-            ComponentSection::Component
-            | ComponentSection::Module
-            | ComponentSection::CoreType
-            | ComponentSection::ComponentType
-            | ComponentSection::CoreInstance
-            | ComponentSection::ComponentInstance
-            | ComponentSection::Canon
-            | ComponentSection::CustomSection
-            | ComponentSection::ComponentStartSection => ("main", &self.main_assumed_ids),
-        };
-
-        vector
+        self.assumed_ids(Self::subtype_of(section))
             .get(&vec_idx)
             .map(|res| res.unwrap_for_idx(subvec_idx))
     }
@@ -598,27 +606,31 @@ impl IdxSpace {
     pub fn assign_assumed_id(&mut self, section: &ComponentSection, vec_idx: usize) -> usize {
         let assumed_id = self.curr_id();
         self.next();
-        let to_update = match section {
-            ComponentSection::ComponentImport => &mut self.imports_assumed_ids,
-            ComponentSection::ComponentExport => &mut self.exports_assumed_ids,
-            ComponentSection::Alias => &mut self.alias_assumed_ids,
+        let subtype = Self::subtype_of(section);
+        let to_update = self.assumed_ids_mut(subtype);
 
-            ComponentSection::Component
-            | ComponentSection::Module
-            | ComponentSection::CoreType
-            | ComponentSection::ComponentType
-            | ComponentSection::CoreInstance
-            | ComponentSection::ComponentInstance
-            | ComponentSection::Canon
-            | ComponentSection::CustomSection
-            | ComponentSection::ComponentStartSection => &mut self.main_assumed_ids,
+        // Figure out the subvec index this assumed_id will occupy, and whether an
+        // existing `Single` entry is being promoted to `Multiple`
+        let (new_subidx, promote_first) = match to_update.get(&vec_idx) {
+            None => (None, None),
+            Some(AssumedIdForIdx::Single(first)) => (Some(1), Some(*first)),
+            Some(AssumedIdForIdx::Multiple(sub_ids)) => (Some(sub_ids.len()), None),
         };
+
         to_update
             .entry(vec_idx)
             .and_modify(|entry| {
                 entry.append(assumed_id);
             })
             .or_insert(AssumedIdForIdx::Single(assumed_id));
+
+        // Maintain a reverse mapping for quick future lookup.
+        if let Some(first_id) = promote_first {
+            self.index_from_assumed_id_cache
+                .insert(first_id, (subtype, vec_idx, Some(0)));
+        }
+        self.index_from_assumed_id_cache
+            .insert(assumed_id, (subtype, vec_idx, new_subidx));
 
         assumed_id
     }
